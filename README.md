@@ -204,6 +204,212 @@ Les identifiants des conteneurs sont différents, mais l'article est toujours l�
 
 Ce qu'un conteneur écrit dans sa propre couche disparaît avec `docker rm`. Un volume nommé est géré par Docker en dehors des conteneurs et a son propre cycle de vie. L'article est enregistré dans la base MySQL, donc dans `tp-db-data`. Les fichiers du site sont dans `tp-wp-data`. En remontant ces deux volumes sur de nouveaux conteneurs, je retrouve le site dans le même état.
 
+## Niveau 2 : Engineer
+
+Les fichiers sont [`niveau2/Dockerfile`](niveau2/Dockerfile), [`niveau2/commandes.sh`](niveau2/commandes.sh) et [`.env.example`](.env.example).
+
+### Sortir les mots de passe des commandes
+
+Avant (niveau 1) :
+
+```bash
+docker run -d \
+  --name tp-mysql \
+  -e MYSQL_ROOT_PASSWORD=root123 \
+  -e MYSQL_PASSWORD=pass123 \
+  ...
+```
+
+Après (niveau 2) :
+
+```bash
+docker run -d \
+  --name tp-mysql \
+  --env-file .env \
+  ...
+```
+
+C'est mieux pour trois raisons :
+
+- les secrets n'apparaissent plus dans les commandes, donc ni dans les scripts ni dans les captures ;
+- ils ne sont plus enregistrés dans l'historique bash ;
+- le fichier `.env` est listé dans `.gitignore`, donc il n'est pas publié. Seul `.env.example`, sans vraies valeurs, est dans le dépôt.
+
+![Contenu de .env.example](screenshots/niveau2/01-env-example.png)
+
+`git check-ignore -v` indique quelle règle fait ignorer le fichier :
+
+![.env ignoré par git](screenshots/niveau2/02-env-ignore.png)
+
+Limites à connaître :
+
+- J'ai conservé les mots de passe du niveau 1, car MySQL n'applique ces variables qu'à la création de la base et le volume `tp-db-data` existe déjà. Comme ils sont visibles plus haut, il faudrait les changer pour un vrai déploiement.
+- Les variables restent lisibles avec `docker inspect` par quiconque a accès au démon Docker.
+- Le même `.env` est donné aux deux conteneurs, donc WordPress reçoit aussi le mot de passe root. Au niveau 3, chaque service ne reçoit que ses propres variables.
+
+### Le Dockerfile
+
+```dockerfile
+FROM wordpress:7.2.0-php8.3-apache
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -fsS -o /dev/null http://localhost/wp-login.php || exit 1
+```
+
+| Élément | Rôle |
+|---|---|
+| `FROM` | image officielle avec un tag fixe |
+| `--interval=15s` | un test toutes les 15 secondes |
+| `--timeout=5s` | un test trop long compte comme un échec |
+| `--start-period=30s` | les échecs pendant le démarrage ne comptent pas |
+| `--retries=3` | trois échecs de suite rendent le conteneur `unhealthy` |
+| `curl -fsS -o /dev/null` | `-f` échoue sur une erreur HTTP, `-sS` n'affiche que les erreurs, la page est jetée |
+| `wp-login.php` | page qui passe par Apache, PHP et la base de données |
+| `exit 1` | code qui signale un échec à Docker |
+
+Avant d'écrire le healthcheck, je vérifie que `curl` existe dans l'image (`--rm` supprime le conteneur de test) :
+
+```bash
+docker run --rm wordpress:7.2.0-php8.3-apache which curl
+```
+
+![curl présent dans l'image](screenshots/niveau2/03-curl-present.png)
+
+### Construire et lancer
+
+Je supprime d'abord les conteneurs du niveau 1 pour libérer les noms et le port. Les volumes sont conservés. `-t 30` laisse 30 secondes à chaque conteneur pour s'arrêter.
+
+```bash
+docker stop -t 30 tp-wordpress tp-mysql && docker rm tp-wordpress tp-mysql
+```
+
+![Suppression des conteneurs du niveau 1](screenshots/niveau2/04-nettoyage-niveau1.png)
+
+```bash
+docker build -t tp-wordpress-custom:1.0 niveau2
+```
+
+`-t` donne un nom et une version à l'image, et `niveau2` est le dossier qui contient le Dockerfile.
+
+![Construction de l'image](screenshots/niveau2/05-build.png)
+
+```bash
+docker run -d \
+  --name tp-mysql \
+  --network tp-net \
+  -v tp-db-data:/var/lib/mysql \
+  --env-file .env \
+  --restart unless-stopped \
+  --stop-timeout 30 \
+  mysql:8.4
+```
+
+![MySQL avec .env](screenshots/niveau2/06-mysql-run.png)
+
+```bash
+docker run -d \
+  --name tp-wordpress \
+  --network tp-net \
+  -v tp-wp-data:/var/www/html \
+  -p 3000:80 \
+  --env-file .env \
+  --restart unless-stopped \
+  --memory 512m \
+  tp-wordpress-custom:1.0
+```
+
+| Option | Rôle |
+|---|---|
+| `--env-file .env` | charge les variables depuis le fichier |
+| `--restart unless-stopped` | redémarrage automatique (voir plus bas) |
+| `--stop-timeout 30` | délai accordé à MySQL avant l'arrêt forcé |
+| `--memory 512m` | WordPress ne peut pas dépasser 512 Mo de mémoire |
+
+![WordPress avec l'image personnalisée](screenshots/niveau2/07-wordpress-run.png)
+
+### Statut healthy
+
+```bash
+docker ps --filter name=tp-
+docker inspect --format '{{json .State.Health}}' tp-wordpress | python3 -m json.tool
+```
+
+La colonne `STATUS` affiche `(healthy)`, et `docker inspect` détaille l'historique des tests (`ExitCode` à 0). `--format` extrait seulement la partie utile, et `python3 -m json.tool` l'indente. Le healthcheck signale un problème mais ne redémarre pas le conteneur à lui seul.
+
+![docker ps avec le statut healthy](screenshots/niveau2/08-docker-ps.png)
+
+![docker inspect du healthcheck](screenshots/niveau2/09-inspect-health.png)
+
+### Limite mémoire
+
+```bash
+docker inspect --format '{{.Name}} restart={{.HostConfig.RestartPolicy.Name}} memoire={{.HostConfig.Memory}} stop-timeout={{.Config.StopTimeout}}' tp-wordpress tp-mysql
+docker stats --no-stream tp-wordpress tp-mysql
+```
+
+`536870912` octets correspondent à 512 x 1024 x 1024, soit 512 Mo. `docker stats --no-stream` prend une seule mesure au lieu d'un affichage continu, et montre la limite `512MiB` pour WordPress. MySQL n'a pas de limite : il peut utiliser toute la mémoire allouée à Docker.
+
+![Limites et restart policy](screenshots/niveau2/10-inspect-limites.png)
+
+![docker stats](screenshots/niveau2/11-docker-stats.png)
+
+### Le réseau
+
+```bash
+docker network inspect tp-net
+```
+
+![docker network inspect](screenshots/niveau2/12-network-inspect.png)
+
+| Champ | Valeur | Signification |
+|---|---|---|
+| `Driver` | `bridge` | réseau virtuel local à la machine |
+| `Subnet` | `172.20.0.0/16` | plage d'adresses du réseau |
+| `Gateway` | `172.20.0.1` | passerelle vers l'extérieur |
+| `tp-mysql` | `172.20.0.2` | adresse de la base |
+| `tp-wordpress` | `172.20.0.3` | adresse de WordPress |
+
+Ces adresses sont attribuées automatiquement et peuvent changer. C'est pourquoi WordPress utilise le nom `tp-mysql`.
+
+Le site fonctionne avec la nouvelle image, et l'article est toujours là :
+
+![Article affiché avec l'image personnalisée](screenshots/niveau2/13-article.png)
+
+### Arrêt propre de MySQL (amélioration par rapport au niveau 1)
+
+Au niveau 1, MySQL s'était arrêté avec le code `137` (tué de force). Avec `--stop-timeout 30`, `docker stop` lui laisse le temps de fermer la base, et les deux conteneurs sortent avec le code `0`.
+
+```bash
+docker stop tp-wordpress tp-mysql
+docker ps -a --filter name=tp-
+docker start tp-mysql tp-wordpress
+```
+
+![Arrêt](screenshots/niveau2/14-stop.png)
+
+![Code de sortie 0](screenshots/niveau2/15-ps-a-arret-propre.png)
+
+![Redémarrage](screenshots/niveau2/16-start.png)
+
+### Restart policy : pourquoi unless-stopped
+
+Un site web doit revenir seul après un crash ou après un redémarrage de Docker Desktop, sauf si je l'ai arrêté volontairement. C'est le comportement de `unless-stopped`. `on-failure` ne relance qu'après un code de sortie différent de 0, et ne relance pas les conteneurs au redémarrage du démon Docker.
+
+Pour le vérifier, je simule un arrêt inattendu en terminant le processus principal depuis l'intérieur du conteneur :
+
+```bash
+docker exec tp-wordpress sh -c 'kill 1'
+docker inspect --format 'redemarrages={{.RestartCount}} etat={{.State.Status}}' tp-wordpress
+docker ps --filter name=tp-
+```
+
+![Arrêt du processus principal](screenshots/niveau2/17-crash-simule.png)
+
+![Le conteneur a été relancé](screenshots/niveau2/18-redemarrage-auto.png)
+
+![De nouveau healthy](screenshots/niveau2/19-ps-apres-redemarrage.png)
+
+
 ## Erreurs rencontrées
 
 ### Erreur 1 : le port 3000 est déjà utilisé
