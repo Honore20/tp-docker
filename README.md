@@ -245,7 +245,7 @@ Limites à connaître :
 
 - J'ai conservé les mots de passe du niveau 1, car MySQL n'applique ces variables qu'à la création de la base et le volume `tp-db-data` existe déjà. Comme ils sont visibles plus haut, il faudrait les changer pour un vrai déploiement.
 - Les variables restent lisibles avec `docker inspect` par quiconque a accès au démon Docker.
-- Le même `.env` est donné aux deux conteneurs, donc WordPress reçoit aussi le mot de passe root. Au niveau 3, chaque service ne reçoit que ses propres variables.
+- Le même `.env` est donné aux deux conteneurs, donc WordPress reçoit aussi le mot de passe root. Ce point est [corrigé au niveau 3](#correction--wordpress-ne-reçoit-plus-le-mot-de-passe-root).
 
 ### Le Dockerfile
 
@@ -410,7 +410,156 @@ docker ps --filter name=tp-
 ![De nouveau healthy](screenshots/niveau2/19-ps-apres-redemarrage.png)
 
 
+## Niveau 3 : Architect
+
+Les fichiers sont [`compose.yaml`](compose.yaml), [`niveau3/commandes.sh`](niveau3/commandes.sh), [`niveau2/Dockerfile`](niveau2/Dockerfile) (réutilisé tel quel) et [`.env.example`](.env.example).
+
+Le fichier `compose.yaml` est à la racine du dépôt : Compose y lit automatiquement le `.env` placé à côté.
+
+| Service | Image | Accès depuis ma machine |
+|---|---|---|
+| `mysql` | `mysql:8.4` | aucun |
+| `wordpress` | `tp-wordpress-custom:1.0` | `http://localhost:3000` |
+| `phpmyadmin` | `phpmyadmin:5.2.3-apache` | `http://localhost:8081` |
+
+### Réutiliser les volumes des niveaux précédents
+
+```yaml
+volumes:
+  tp-db-data:
+    external: true
+  tp-wp-data:
+    external: true
+```
+
+J'ai choisi de déclarer les deux volumes en `external` pour garder le site et l'article créés au niveau 1. Sans cela, Compose créerait deux nouveaux volumes vides, préfixés par le nom du projet (`tp-docker_tp-db-data`), et il faudrait réinstaller WordPress.
+
+Conséquences :
+
+- Compose ne crée pas un volume `external` : sur une machine neuve, il faut d'abord lancer `docker volume create tp-db-data` et `docker volume create tp-wp-data`.
+- Compose ne le supprime pas non plus, même avec `docker compose down -v` : les données sont protégées d'une suppression accidentelle de la pile.
+
+### Correction : WordPress ne reçoit plus le mot de passe root
+
+C'est la correction du point signalé au niveau 2, où les deux conteneurs recevaient tout le fichier `.env`. Ici, je n'utilise plus `--env-file` : chaque service liste uniquement les variables dont il a besoin, et Compose remplace `${...}` par les valeurs du `.env`.
+
+```yaml
+  mysql:
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+
+  wordpress:
+    environment:
+      WORDPRESS_DB_HOST: mysql:3306
+      WORDPRESS_DB_NAME: ${WORDPRESS_DB_NAME}
+      WORDPRESS_DB_USER: ${WORDPRESS_DB_USER}
+      WORDPRESS_DB_PASSWORD: ${WORDPRESS_DB_PASSWORD}
+```
+
+phpMyAdmin ne reçoit aucun identifiant : je les saisis sur la page de connexion.
+
+### Ce qu'apporte le fichier compose
+
+| Élément | Rôle |
+|---|---|
+| `healthcheck` sur `mysql` | `mysqladmin ping` en TCP indique quand le serveur répond |
+| `depends_on` avec `service_healthy` | WordPress et phpMyAdmin attendent que MySQL soit prêt, au lieu de la boucle d'attente du niveau 2 |
+| `build: ./niveau2` | construit mon image personnalisée, avec son healthcheck |
+| `restart: unless-stopped` | même politique qu'au niveau 2 |
+| `mem_limit: 512m` | même limite mémoire qu'au niveau 2 |
+| `stop_grace_period: 30s` | laisse à MySQL le temps de s'arrêter proprement |
+| `127.0.0.1:8081:80` | phpMyAdmin n'est joignable que depuis ma machine, pas depuis le réseau local |
+
+Compose crée aussi son propre réseau, `tp-docker_default`, où les services se joignent par leur nom. WordPress utilise donc `mysql:3306`.
+
+### Lancer la pile
+
+Je supprime d'abord les conteneurs du niveau 2 : ils occupent le port 3000, et deux serveurs MySQL ne doivent pas utiliser le même volume en même temps.
+
+```bash
+docker stop -t 30 tp-wordpress tp-mysql && docker rm tp-wordpress tp-mysql
+```
+
+![Suppression des conteneurs du niveau 2](screenshots/niveau3/01-nettoyage-niveau2.png)
+
+```bash
+docker compose --progress plain up -d --build --wait
+```
+
+`--build` construit l'image, `--wait` attend que les services soient démarrés et en bonne santé, et `--progress plain` affiche le détail en texte simple.
+
+![Démarrage de la pile](screenshots/niveau3/02-compose-up.png)
+
+### MySQL sans aucun port publié
+
+Le service `mysql` n'a pas de section `ports:`.
+
+```bash
+docker compose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+```
+
+Pour `mysql`, la colonne `PORTS` affiche `3306/tcp, 33060/tcp` sans flèche `->` : ces ports ne sont pas publiés sur la machine. Pour les deux autres services, la flèche montre le port publié.
+
+![docker compose ps](screenshots/niveau3/03-compose-ps.png)
+
+Test de connexion depuis l'hôte, avec la redirection `/dev/tcp` de bash :
+
+```bash
+timeout 3 bash -c '</dev/tcp/127.0.0.1/3306' && echo 'port 3306 ouvert' || echo 'connexion à 127.0.0.1:3306 impossible'
+```
+
+La connexion est refusée :
+
+![Connexion au port 3306 refusée](screenshots/niveau3/04-port-3306-ferme.png)
+
+### Vérifier les variables de WordPress
+
+```bash
+docker compose exec -T wordpress sh -c 'env | cut -d= -f1 | grep -E "MYSQL|WORDPRESS_DB" | sort'
+```
+
+`cut -d= -f1` n'affiche que les noms des variables, jamais leurs valeurs. Il n'y a aucune variable `MYSQL_`, donc pas de `MYSQL_ROOT_PASSWORD` dans le conteneur WordPress.
+
+![Variables du conteneur WordPress](screenshots/niveau3/05-variables-wordpress.png)
+
+### Les volumes utilisés
+
+```bash
+docker compose config --volumes && docker volume ls --filter name=tp-
+```
+
+La pile utilise bien les volumes `tp-db-data` et `tp-wp-data`, et aucun volume préfixé n'a été créé.
+
+![Volumes réutilisés](screenshots/niveau3/06-volumes.png)
+
+### phpMyAdmin
+
+Sur `http://localhost:8081`, je me connecte avec le compte de WordPress (`wpuser`), et non avec root.
+
+![Connexion à phpMyAdmin](screenshots/niveau3/07-phpmyadmin-connexion.png)
+
+Dans la table `wp_posts`, la ligne d'`ID` 5 est mon article, "Mon article persistant du TP Docker", au statut `publish`. La ligne 7, de même titre avec le statut `inherit`, est une révision enregistrée par WordPress.
+
+![Table wp_posts avec l'article](screenshots/niveau3/08-wp-posts.png)
+
+Le même article est affiché par le site :
+
+![Article affiché par la pile Compose](screenshots/niveau3/09-article.png)
+
+### Arrêter la pile
+
+```bash
+docker compose down
+```
+
+Cette commande supprime les conteneurs et le réseau du projet. Les volumes restent.
+
 ## Erreurs rencontrées
+
+Ces deux erreurs se sont produites au niveau 1.
 
 ### Erreur 1 : le port 3000 est déjà utilisé
 
@@ -447,3 +596,7 @@ Le conteneur `tp-wordpress` a tout de même été créé, mais il n'a pas démar
 ![Suppression de l'ancien conteneur](screenshots/niveau1/09-wordpress-rm.png)
 
 ![Lancement réussi](screenshots/niveau1/10-wordpress-run.png)
+
+## Conclusion
+
+Ce TP m'a appris qu'un conteneur est jetable et que ce qui compte doit vivre dans un volume : mon article a survécu à la suppression des conteneurs puis au passage à Compose. J'ai aussi compris que les conteneurs d'un même réseau se trouvent par leur nom, et qu'une base de données n'a pas besoin de publier de port. Un conteneur démarré n'est pas forcément prêt, d'où l'intérêt des healthchecks. Enfin, mettre les mots de passe dans un `.env` ne suffit pas : chaque service ne doit recevoir que ce dont il a besoin.
