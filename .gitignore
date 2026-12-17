@@ -1,0 +1,10 @@
+# Secrets
+.env
+
+# Outils locaux, hors rendu
+capture.sh
+browser.py
+.tools/
+.venv/
+.captures/
+__pycache__/
