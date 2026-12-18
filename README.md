@@ -159,6 +159,14 @@ Article publié :
 
 ### 7. Arrêter et supprimer les conteneurs
 
+Pour prouver la persistance, j'ai rejoué toute cette séquence avec les commandes du niveau 1 le 18/12/2026. La date et l'heure d'exécution sont affichées en haut de chaque capture. Je relance d'abord MySQL et WordPress sur les volumes existants (même commandes que plus haut) :
+
+![Lancement de MySQL](screenshots/niveau1/21-mysql-lancement.png)
+
+![Lancement de WordPress](screenshots/niveau1/22-wordpress-lancement.png)
+
+![Conteneurs en cours d'exécution avant l'arrêt](screenshots/niveau1/23-ps-avant-arret.png)
+
 ```bash
 docker stop tp-wordpress tp-mysql
 docker ps -a --filter name=tp-
@@ -166,39 +174,76 @@ docker ps -a --filter name=tp-
 
 `docker stop` demande aux processus de s'arrêter. `-a` affiche aussi les conteneurs arrêtés.
 
-![Arrêt](screenshots/niveau1/21-stop.png)
+![Arrêt des deux conteneurs](screenshots/niveau1/24-stop.png)
 
-![Conteneurs arrêtés](screenshots/niveau1/22-ps-a-arretes.png)
+![Conteneurs arrêtés (code de sortie 0)](screenshots/niveau1/25-ps-a-arretes.png)
 
-Remarque : MySQL affiche le code `137`, ce qui signifie qu'il a été tué (SIGKILL) avant d'avoir fini de s'arrêter. Les données ont été conservées, mais il est préférable de lui laisser plus de temps (option `-t` de `docker stop`).
+Dans ce rejeu, les deux conteneurs sortent avec le code `0`. Lors de ma première exécution, MySQL était sorti avec `137` (tué par SIGKILL après le délai de 10 secondes par défaut de `docker stop`). Le code dépend du temps que met MySQL à se fermer : c'est pourquoi j'ajoute `--stop-timeout` au niveau 2.
 
 ```bash
 docker rm tp-wordpress tp-mysql
 docker ps -a --filter name=tp-
+```
+
+`docker rm` supprime les conteneurs. Je n'utilise pas `-v` et je ne supprime pas les volumes.
+
+![Suppression des conteneurs](screenshots/niveau1/26-rm.png)
+
+Après la suppression, `docker ps -a` ne liste plus aucun conteneur `tp-` (seule la ligne d'en-tête reste) :
+
+![Plus aucun conteneur tp-](screenshots/niveau1/27-ps-a-supprimes.png)
+
+### Preuve que les volumes ont survécu
+
+Toutes les commandes suivantes sont exécutées **après** la suppression des conteneurs.
+
+```bash
 docker volume ls --filter name=tp-
 ```
 
-`docker rm` supprime les conteneurs. Je n'utilise pas `-v` et je ne supprime pas les volumes : ils restent.
+Les volumes `tp-db-data` et `tp-wp-data` sont toujours là :
 
-![Suppression](screenshots/niveau1/23-rm.png)
+![docker volume ls après docker rm](screenshots/niveau1/28-volumes-conserves.png)
 
-![Plus aucun conteneur](screenshots/niveau1/24-ps-a-supprimes.png)
+```bash
+docker volume inspect tp-db-data tp-wp-data
+```
 
-![Volumes conservés](screenshots/niveau1/25-volumes-conserves.png)
+`docker volume inspect` donne le détail : pilote `local`, emplacement des données (`Mountpoint`) et date de création (`CreatedAt`), qui est celle du 17/12, bien antérieure à ces conteneurs.
+
+![docker volume inspect](screenshots/niveau1/29-volume-inspect.png)
+
+Lister les volumes ne montre pas ce qu'ils contiennent. Je monte donc chacun dans un conteneur jetable (`--rm`, supprimé dès qu'il se termine) basé sur `alpine`, et je liste son contenu :
+
+```bash
+docker run --rm -v tp-db-data:/data alpine ls /data/wordpress
+```
+
+Le dossier `wordpress` est la base MySQL du site. On y voit les fichiers de ses tables, dont `wp_posts.ibd` qui contient les articles :
+
+![Contenu du volume tp-db-data](screenshots/niveau1/30-contenu-volume-db.png)
+
+```bash
+docker run --rm -v tp-wp-data:/data alpine ls /data
+```
+
+Le volume `tp-wp-data` contient les fichiers du site : `wp-config.php`, `wp-content`, `wp-admin`...
+
+![Contenu du volume tp-wp-data](screenshots/niveau1/31-contenu-volume-wp.png)
 
 ### 8. Relancer avec les mêmes volumes
 
 Je relance les deux commandes `docker run` à l'identique.
 
-![Relance de MySQL](screenshots/niveau1/26-mysql-relance.png)
+![Relance de MySQL](screenshots/niveau1/32-mysql-relance.png)
 
-![Relance de WordPress](screenshots/niveau1/27-wordpress-relance.png)
+![Relance de WordPress](screenshots/niveau1/33-wordpress-relance.png)
 
-![Nouveaux conteneurs](screenshots/niveau1/28-ps-apres-relance.png)
+![Nouveaux conteneurs (identifiants différents)](screenshots/niveau1/34-ps-apres-relance.png)
 
-Les identifiants des conteneurs sont différents, mais l'article est toujours là :
+Les identifiants des conteneurs sont différents de ceux d'avant la suppression, mais l'article est toujours là :
 
-![Article toujours présent](screenshots/niveau1/29-article-apres-relance.png)
+![Article toujours présent dans le navigateur](screenshots/niveau1/35-article-apres-relance.png)
 
 ### Pourquoi l'article survit
 
@@ -252,6 +297,14 @@ Limites à connaître :
 ```dockerfile
 FROM wordpress:7.2.0-php8.3-apache
 
+LABEL org.opencontainers.image.authors="AVEKOR Honoré" \
+      org.opencontainers.image.version="1.0" \
+      org.opencontainers.image.title="tp-wordpress-custom"
+
+RUN a2enmod headers \
+ && echo 'Header set X-TP-Image "tp-wordpress-custom:1.0"' > /etc/apache2/conf-available/tp-image.conf \
+ && a2enconf tp-image
+
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
   CMD curl -fsS -o /dev/null http://localhost/wp-login.php || exit 1
 ```
@@ -259,6 +312,10 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
 | Élément | Rôle |
 |---|---|
 | `FROM` | image officielle avec un tag fixe |
+| `LABEL` | métadonnées (auteur, version, titre) enregistrées dans l'image, lisibles avec `docker image inspect` |
+| `a2enmod headers` | active le module Apache qui permet de modifier les en-têtes HTTP |
+| `Header set X-TP-Image ...` | Apache ajoute l'en-tête `X-TP-Image: tp-wordpress-custom:1.0` à chaque réponse |
+| `a2enconf tp-image` | active le fichier de configuration qui contient cette directive |
 | `--interval=15s` | un test toutes les 15 secondes |
 | `--timeout=5s` | un test trop long compte comme un échec |
 | `--start-period=30s` | les échecs pendant le démarrage ne comptent pas |
@@ -277,13 +334,13 @@ docker run --rm wordpress:7.2.0-php8.3-apache which curl
 
 ### Construire et lancer
 
-Je supprime d'abord les conteneurs du niveau 1 pour libérer les noms et le port. Les volumes sont conservés. `-t 30` laisse 30 secondes à chaque conteneur pour s'arrêter.
+Je supprime d'abord les conteneurs du niveau 1 (ceux relancés à la fin de la section 8) pour libérer les noms et le port. Les volumes sont conservés. `-t 30` laisse 30 secondes à chaque conteneur pour s'arrêter.
 
 ```bash
 docker stop -t 30 tp-wordpress tp-mysql && docker rm tp-wordpress tp-mysql
 ```
 
-![Suppression des conteneurs du niveau 1](screenshots/niveau2/04-nettoyage-niveau1.png)
+![Arrêt puis suppression des conteneurs du niveau 1](screenshots/niveau2/04-nettoyage-niveau1.png)
 
 ```bash
 docker build -t tp-wordpress-custom:1.0 niveau2
@@ -325,7 +382,7 @@ docker run -d \
 | `--stop-timeout 30` | délai accordé à MySQL avant l'arrêt forcé |
 | `--memory 512m` | WordPress ne peut pas dépasser 512 Mo de mémoire |
 
-![WordPress avec l'image personnalisée](screenshots/niveau2/07-wordpress-run.png)
+![Lancement de WordPress avec l'image personnalisée](screenshots/niveau2/07-wordpress-run.png)
 
 ### Statut healthy
 
@@ -336,7 +393,7 @@ docker inspect --format '{{json .State.Health}}' tp-wordpress | python3 -m json.
 
 La colonne `STATUS` affiche `(healthy)`, et `docker inspect` détaille l'historique des tests (`ExitCode` à 0). `--format` extrait seulement la partie utile, et `python3 -m json.tool` l'indente. Le healthcheck signale un problème mais ne redémarre pas le conteneur à lui seul.
 
-![docker ps avec le statut healthy](screenshots/niveau2/08-docker-ps.png)
+![docker ps : la colonne IMAGE affiche tp-wordpress-custom:1.0 et le statut healthy](screenshots/niveau2/08-docker-ps.png)
 
 ![docker inspect du healthcheck](screenshots/niveau2/09-inspect-health.png)
 
@@ -371,13 +428,41 @@ docker network inspect tp-net
 
 Ces adresses sont attribuées automatiquement et peuvent changer. C'est pourquoi WordPress utilise le nom `tp-mysql`.
 
-Le site fonctionne avec la nouvelle image, et l'article est toujours là :
+### Prouver que c'est bien mon image
 
-![Article affiché avec l'image personnalisée](screenshots/niveau2/13-article.png)
+Une image construite avec mon Dockerfile doit pouvoir être distinguée de l'image officielle. J'ai donc ajouté au Dockerfile un `LABEL` et un en-tête HTTP, puis reconstruit l'image. Trois preuves :
+
+1. **Le nom de l'image du conteneur.** La colonne `IMAGE` de `docker ps` (capture 08 plus haut) indique `tp-wordpress-custom:1.0` et non `wordpress:7.2.0-php8.3-apache`.
+
+2. **Le LABEL.** Il est enregistré dans l'image et se lit avec `docker image inspect` :
+
+```bash
+docker image inspect tp-wordpress-custom:1.0 --format '{{json .Config.Labels}}' | python3 -m json.tool --no-ensure-ascii
+```
+
+`--format '{{json .Config.Labels}}'` n'extrait que les étiquettes, et `json.tool` les indente.
+
+![LABEL de l'image](screenshots/niveau2/13-image-inspect-label.png)
+
+3. **L'en-tête HTTP.** Il est ajouté par Apache à chaque réponse, donc c'est le conteneur en cours d'exécution qui le prouve :
+
+```bash
+curl -sI http://localhost:3000
+```
+
+`-I` n'affiche que les en-têtes de la réponse, et `-s` masque la barre de progression. La ligne `X-TP-Image: tp-wordpress-custom:1.0` n'existe pas dans l'image officielle.
+
+![En-tête X-TP-Image](screenshots/niveau2/14-curl-header.png)
+
+Enfin, je publie un nouvel article propre au niveau 2, "Article publié avec l'image personnalisée" (distinct de l'article du niveau 1). Rédaction dans l'éditeur, puis article publié :
+
+![Rédaction de l'article du niveau 2](screenshots/niveau2/15-article-redaction.png)
+
+![Article du niveau 2 affiché par le conteneur tp-wordpress-custom:1.0](screenshots/niveau2/16-article-publie.png)
 
 ### Arrêt propre de MySQL (amélioration par rapport au niveau 1)
 
-Au niveau 1, MySQL s'était arrêté avec le code `137` (tué de force). Avec `--stop-timeout 30`, `docker stop` lui laisse le temps de fermer la base, et les deux conteneurs sortent avec le code `0`.
+Lors de ma première exécution du niveau 1, MySQL s'était arrêté avec le code `137` (tué de force). Avec `--stop-timeout 30`, `docker stop` lui laisse jusqu'à 30 secondes pour fermer la base, ce qui garantit une sortie propre : les deux conteneurs sortent avec le code `0`.
 
 ```bash
 docker stop tp-wordpress tp-mysql
@@ -385,11 +470,11 @@ docker ps -a --filter name=tp-
 docker start tp-mysql tp-wordpress
 ```
 
-![Arrêt](screenshots/niveau2/14-stop.png)
+![Arrêt des deux conteneurs](screenshots/niveau2/17-stop.png)
 
-![Code de sortie 0](screenshots/niveau2/15-ps-a-arret-propre.png)
+![Code de sortie 0 pour WordPress et MySQL](screenshots/niveau2/18-ps-a-arret-propre.png)
 
-![Redémarrage](screenshots/niveau2/16-start.png)
+![Redémarrage](screenshots/niveau2/19-start.png)
 
 ### Restart policy : pourquoi unless-stopped
 
@@ -403,11 +488,32 @@ docker inspect --format 'redemarrages={{.RestartCount}} etat={{.State.Status}}' 
 docker ps --filter name=tp-
 ```
 
-![Arrêt du processus principal](screenshots/niveau2/17-crash-simule.png)
+![Arrêt du processus principal](screenshots/niveau2/20-crash-simule.png)
 
-![Le conteneur a été relancé](screenshots/niveau2/18-redemarrage-auto.png)
+![Le conteneur a été relancé](screenshots/niveau2/21-redemarrage-auto.png)
 
-![De nouveau healthy](screenshots/niveau2/19-ps-apres-redemarrage.png)
+![De nouveau healthy](screenshots/niveau2/22-ps-apres-redemarrage.png)
+
+### Arrêter et supprimer les conteneurs du niveau 2
+
+Je termine le niveau comme le précédent : arrêt, vérification des codes de sortie, puis suppression. Les volumes restent.
+
+```bash
+docker stop tp-wordpress tp-mysql
+docker ps -a --filter name=tp-
+docker rm tp-wordpress tp-mysql
+docker ps -a --filter name=tp-
+```
+
+![Arrêt final](screenshots/niveau2/23-stop-final.png)
+
+Les deux conteneurs affichent `Exited (0)`, dont MySQL :
+
+![Code de sortie 0 de MySQL avant la suppression](screenshots/niveau2/24-ps-a-avant-rm.png)
+
+![Suppression des conteneurs du niveau 2](screenshots/niveau2/25-rm-final.png)
+
+![Plus aucun conteneur tp- après la suppression](screenshots/niveau2/26-ps-a-apres-rm.png)
 
 
 ## Niveau 3 : Architect
@@ -477,13 +583,7 @@ Compose crée aussi son propre réseau, `tp-docker_default`, où les services se
 
 ### Lancer la pile
 
-Je supprime d'abord les conteneurs du niveau 2 : ils occupent le port 3000, et deux serveurs MySQL ne doivent pas utiliser le même volume en même temps.
-
-```bash
-docker stop -t 30 tp-wordpress tp-mysql && docker rm tp-wordpress tp-mysql
-```
-
-![Suppression des conteneurs du niveau 2](screenshots/niveau3/01-nettoyage-niveau2.png)
+Les conteneurs du niveau 2 ont été supprimés à la fin du niveau 2 : ils occuperaient le port 3000, et deux serveurs MySQL ne doivent pas utiliser le même volume en même temps. La pile Compose peut donc démarrer.
 
 ```bash
 docker compose --progress plain up -d --build --wait
@@ -491,7 +591,7 @@ docker compose --progress plain up -d --build --wait
 
 `--build` construit l'image, `--wait` attend que les services soient démarrés et en bonne santé, et `--progress plain` affiche le détail en texte simple.
 
-![Démarrage de la pile](screenshots/niveau3/02-compose-up.png)
+![Démarrage de la pile](screenshots/niveau3/01-compose-up.png)
 
 ### MySQL sans aucun port publié
 
@@ -503,7 +603,7 @@ docker compose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}\t{{.Port
 
 Pour `mysql`, la colonne `PORTS` affiche `3306/tcp, 33060/tcp` sans flèche `->` : ces ports ne sont pas publiés sur la machine. Pour les deux autres services, la flèche montre le port publié.
 
-![docker compose ps](screenshots/niveau3/03-compose-ps.png)
+![docker compose ps](screenshots/niveau3/02-compose-ps.png)
 
 Test de connexion depuis l'hôte, avec la redirection `/dev/tcp` de bash :
 
@@ -513,7 +613,7 @@ timeout 3 bash -c '</dev/tcp/127.0.0.1/3306' && echo 'port 3306 ouvert' || echo 
 
 La connexion est refusée :
 
-![Connexion au port 3306 refusée](screenshots/niveau3/04-port-3306-ferme.png)
+![Connexion au port 3306 refusée](screenshots/niveau3/03-port-3306-ferme.png)
 
 ### Vérifier les variables de WordPress
 
@@ -523,7 +623,7 @@ docker compose exec -T wordpress sh -c 'env | cut -d= -f1 | grep -E "MYSQL|WORDP
 
 `cut -d= -f1` n'affiche que les noms des variables, jamais leurs valeurs. Il n'y a aucune variable `MYSQL_`, donc pas de `MYSQL_ROOT_PASSWORD` dans le conteneur WordPress.
 
-![Variables du conteneur WordPress](screenshots/niveau3/05-variables-wordpress.png)
+![Variables du conteneur WordPress](screenshots/niveau3/04-variables-wordpress.png)
 
 ### Les volumes utilisés
 
@@ -533,33 +633,52 @@ docker compose config --volumes && docker volume ls --filter name=tp-
 
 La pile utilise bien les volumes `tp-db-data` et `tp-wp-data`, et aucun volume préfixé n'a été créé.
 
-![Volumes réutilisés](screenshots/niveau3/06-volumes.png)
+![Volumes réutilisés](screenshots/niveau3/05-volumes.png)
 
 ### phpMyAdmin
 
 Sur `http://localhost:8081`, je me connecte avec le compte de WordPress (`wpuser`), et non avec root.
 
-![Connexion à phpMyAdmin](screenshots/niveau3/07-phpmyadmin-connexion.png)
+![Connexion à phpMyAdmin](screenshots/niveau3/06-phpmyadmin-connexion.png)
 
-Dans la table `wp_posts`, la ligne d'`ID` 5 est mon article, "Mon article persistant du TP Docker", au statut `publish`. La ligne 7, de même titre avec le statut `inherit`, est une révision enregistrée par WordPress.
+Dans l'onglet SQL, je liste les articles de la base avec une requête (`SELECT ... FROM wp_posts WHERE post_type = 'post'`). Deux articles au statut `publish` sont présents : l'`ID` 5, "Mon article persistant du TP Docker" (niveau 1), et l'`ID` 9, "Article publié avec l'image personnalisée" (niveau 2). L'`ID` 1 est l'article d'exemple de WordPress, et l'`ID` 4 un brouillon automatique.
 
-![Table wp_posts avec l'article](screenshots/niveau3/08-wp-posts.png)
+![Requête sur wp_posts : les articles du niveau 1 (ID 5) et du niveau 2 (ID 9)](screenshots/niveau3/07-wp-posts.png)
 
-Le même article est affiché par le site :
+Les deux mêmes articles sont affichés par le site, servi par la pile Compose. Article du niveau 1 :
 
-![Article affiché par la pile Compose](screenshots/niveau3/09-article.png)
+![Article du niveau 1 affiché par la pile Compose](screenshots/niveau3/08-article-n1.png)
+
+Article du niveau 2 :
+
+![Article du niveau 2 affiché par la pile Compose](screenshots/niveau3/09-article-n2.png)
 
 ### Arrêter la pile
 
 ```bash
 docker compose down
+docker compose ps
+docker ps -a --filter name=tp-
+docker volume ls --filter name=tp-
 ```
 
-Cette commande supprime les conteneurs et le réseau du projet. Les volumes restent.
+`docker compose down` supprime les conteneurs et le réseau du projet. Les volumes restent (ils sont de toute façon `external`).
+
+![docker compose down](screenshots/niveau3/10-compose-down.png)
+
+`docker compose ps` ne liste plus aucun service, et `docker ps -a` plus aucun conteneur `tp-` :
+
+![docker compose ps après down](screenshots/niveau3/11-compose-ps-apres.png)
+
+![docker ps -a après down](screenshots/niveau3/12-ps-a-apres.png)
+
+Les deux volumes sont toujours présents :
+
+![Volumes conservés après down](screenshots/niveau3/13-volumes-apres.png)
 
 ## Erreurs rencontrées
 
-Ces deux erreurs se sont produites au niveau 1.
+Les erreurs 1 et 2 se sont produites au niveau 1 ; les erreurs 3 à 5 pendant le rejeu des captures.
 
 ### Erreur 1 : le port 3000 est déjà utilisé
 
@@ -591,12 +710,36 @@ Le conteneur `tp-wordpress` a tout de même été créé, mais il n'a pas démar
 
 **Cause** : le conteneur créé lors de la première tentative existait toujours. Un nom de conteneur est unique, même si le conteneur n'est pas démarré.
 
-**Correction** : je supprime l'ancien conteneur avec `docker rm`, puis je relance la commande, qui réussit.
+**Correction** : je supprime l'ancien conteneur avec `docker rm`, puis je relance la commande, qui réussit (voir la capture du lancement dans la section « 3 et 4 »).
 
 ![Suppression de l'ancien conteneur](screenshots/niveau1/09-wordpress-rm.png)
 
-![Lancement réussi](screenshots/niveau1/10-wordpress-run.png)
+### Erreur 3 : le démon Docker ne répond pas
+
+**Commande** : n'importe quelle commande `docker`, au début du rejeu.
+
+**Message** : `The command 'docker' could not be found in this WSL 2 distro.` (dans WSL) et `failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine` (avec `docker.exe`).
+
+**Cause** : Docker Desktop n'était pas lancé, donc l'intégration WSL n'exposait pas la commande `docker` et le démon était injoignable. Je n'ai pas de capture de cette erreur : elle s'est produite avant le rejeu.
+
+**Correction** : démarrer Docker Desktop.
+
+### Erreur 4 : le port 3000 est de nouveau pris, au redémarrage de Docker Desktop
+
+**Cause** : au redémarrage de Docker Desktop, le conteneur `sentinel_frontend` d'un autre de mes projets a redémarré tout seul (restart policy) et a repris le port 3000, comme à l'erreur 1.
+
+**Correction** : `docker stop sentinel_frontend` avant de lancer le TP, puis vérification que plus aucun conteneur ne publie le port 3000.
+
+### Erreur 5 : le réseau existe déjà
+
+**Commande** : `docker network create tp-net`, en voulant recréer le réseau avant le rejeu du niveau 1.
+
+**Message** : `Error response from daemon: network with name tp-net already exists`
+
+**Cause** : le réseau `tp-net` n'avait pas été supprimé (`docker rm` ne supprime pas les réseaux). L'erreur est sans gravité : le réseau est réutilisable tel quel. La capture ci-dessous a été prise en rejouant la commande après coup, pour montrer le message exact.
+
+![Réseau déjà existant](screenshots/niveau1/36-network-existe-deja.png)
 
 ## Conclusion
 
-Ce TP m'a appris qu'un conteneur est jetable et que ce qui compte doit vivre dans un volume : mon article a survécu à la suppression des conteneurs puis au passage à Compose. J'ai aussi compris que les conteneurs d'un même réseau se trouvent par leur nom, et qu'une base de données n'a pas besoin de publier de port. Un conteneur démarré n'est pas forcément prêt, d'où l'intérêt des healthchecks. Enfin, mettre les mots de passe dans un `.env` ne suffit pas : chaque service ne doit recevoir que ce dont il a besoin.
+Ce TP m'a appris qu'un conteneur est jetable et que ce qui compte doit vivre dans un volume : mes articles ont survécu à la suppression des conteneurs puis au passage à Compose. J'ai aussi compris que les conteneurs d'un même réseau se trouvent par leur nom, et qu'une base de données n'a pas besoin de publier de port. Un conteneur démarré n'est pas forcément prêt, d'où l'intérêt des healthchecks. Enfin, mettre les mots de passe dans un `.env` ne suffit pas : chaque service ne doit recevoir que ce dont il a besoin.
